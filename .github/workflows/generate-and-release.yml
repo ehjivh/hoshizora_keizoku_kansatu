@@ -1,0 +1,284 @@
+name: GeoJSON自動生成とリリース
+
+# 設計の詳細は docs/automation.md を参照。
+# - main への push（入力CSV・変換プログラム等の変更）: 生成 → 検証 → 生成物を
+#   main へコミットバック → GitHub Release を作成する。
+# - pull_request: 生成と検証のみ（コミットバックもリリースもしない）。
+# - workflow_dispatch: 版数・リリース有無・コミットバック有無を指定して手動実行。
+#
+# 生成の正本は元の PHP 版（csv_to_geojson.php / stats.php）であり、
+# Python 版（csv_to_geojson.py）は隔離ディレクトリで実行して件数を照合する。
+# どちらも元のファイルは変更しない。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "csv/**"
+      - "csv_to_geojson.php"
+      - "csv_to_geojson.py"
+      - "stats.php"
+      - "prefectures.json"
+      - "N03-21_210101.json"
+      - "map.html"
+      - "tools/**"
+      - ".github/workflows/generate-and-release.yml"
+  pull_request:
+    paths:
+      - "csv/**"
+      - "csv_to_geojson.php"
+      - "csv_to_geojson.py"
+      - "stats.php"
+      - "prefectures.json"
+      - "N03-21_210101.json"
+      - "map.html"
+      - "tools/**"
+      - ".github/workflows/generate-and-release.yml"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "リリース版数（タグ名）。空欄なら data-YYYYMMDD-<短縮SHA> を自動採番"
+        required: false
+        type: string
+      create_release:
+        description: "GitHub Release を作成する"
+        required: false
+        type: boolean
+        default: true
+      commit_back:
+        description: "生成物を main へコミットバックする"
+        required: false
+        type: boolean
+        default: true
+      prerelease:
+        description: "プレリリースとして公開する"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# 同じブランチの生成が並行して走り、コミットバックやリリースが競合しないようにする。
+# PRだけは古い実行をキャンセルしてよい。
+concurrency:
+  group: generate-and-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  generate:
+    name: 生成と検証
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      create_release: ${{ steps.meta.outputs.create_release }}
+      commit_back: ${{ steps.meta.outputs.commit_back }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 実行条件を決める
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CREATE_RELEASE: ${{ inputs.create_release }}
+          INPUT_COMMIT_BACK: ${{ inputs.commit_back }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          version="$INPUT_VERSION"
+          if [ -z "$version" ]; then
+            version="data-$(date -u +%Y%m%d)-${GITHUB_SHA::7}"
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'; then
+            echo "::error::版数の形式が不正である: $version"
+            exit 1
+          fi
+          create_release=false
+          commit_back=false
+          prerelease=false
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              create_release=true
+              commit_back=true
+              ;;
+            workflow_dispatch)
+              create_release="$INPUT_CREATE_RELEASE"
+              commit_back="$INPUT_COMMIT_BACK"
+              prerelease="$INPUT_PRERELEASE"
+              if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+                commit_back=false
+              fi
+              ;;
+          esac
+          {
+            echo "version=$version"
+            echo "create_release=$create_release"
+            echo "commit_back=$commit_back"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "version=$version create_release=$create_release commit_back=$commit_back prerelease=$prerelease"
+
+      - name: PHP を用意する
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: mbstring
+          coverage: none
+
+      - name: Python を用意する
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 元のプログラムの構文を確認する
+        run: |
+          set -euo pipefail
+          php -v | head -1
+          python3 --version
+          php -l csv_to_geojson.php
+          php -l stats.php
+          python3 -m py_compile csv_to_geojson.py tools/build_release.py
+
+      - name: 既存の生成物を消してから生成する（古い生成物で成功扱いにしない）
+        run: |
+          set -euo pipefail
+          rm -rf geojson stats.csv stats.json dist
+          mkdir -p geojson
+
+      - name: PHP版で生成する（正本）
+        run: |
+          set -euo pipefail
+          php csv_to_geojson.php
+          php stats.php > stats.csv
+          ls -l geojson stats.csv stats.json
+
+      - name: Python版を隔離ディレクトリで実行する（件数照合用）
+        run: |
+          set -euo pipefail
+          check_dir="$(mktemp -d)"
+          cp csv_to_geojson.py "$check_dir/"
+          cp -r csv "$check_dir/"
+          (cd "$check_dir" && python3 csv_to_geojson.py)
+          echo "PYTHON_GEOJSON_DIR=$check_dir/geojson" >> "$GITHUB_ENV"
+
+      - name: 検証してリリース用パッケージを作る
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 tools/build_release.py \
+            --version "$VERSION" \
+            --commit "$GITHUB_SHA" \
+            --python-geojson-dir "$PYTHON_GEOJSON_DIR"
+          ls -l dist
+          cat dist/SHA256SUMS.txt
+
+      - name: 生成物をまとめる（コミットバック用）
+        run: tar -czf generated-data.tar.gz geojson stats.csv stats.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: generated-data
+          path: generated-data.tar.gz
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-package
+          path: dist/
+          retention-days: 90
+
+  commit-back:
+    name: 生成物を main へコミットバック
+    needs: generate
+    if: needs.generate.outputs.commit_back == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 生成元コミットに固定する。実行中に main が進んでいた場合は
+          # push が失敗して可視化され、後続の実行が再生成する。
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: generated-data
+
+      - name: 生成物を展開して差分があればコミットする
+        id: commit
+        run: |
+          set -euo pipefail
+          tar -xzf generated-data.tar.gz
+          rm -f generated-data.tar.gz
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add geojson stats.csv stats.json
+          if git diff --cached --quiet; then
+            echo "生成物に差分はないため、コミットしない。"
+          else
+            # [skip ci] と GITHUB_TOKEN の仕様により、このコミットで
+            # ワークフローが再実行されることはない。
+            git commit -m "chore(data): GeoJSONと統計を自動生成 [skip ci]"
+            git push origin HEAD:main
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: GitHub Release を作成
+    needs: [generate, commit-back]
+    if: >-
+      always() &&
+      needs.generate.result == 'success' &&
+      (needs.commit-back.result == 'success' || needs.commit-back.result == 'skipped') &&
+      needs.generate.outputs.create_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-package
+          path: dist
+
+      - name: リリースを作成する（既存ならアセットを差し替える）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.generate.outputs.version }}
+          PRERELEASE: ${{ needs.generate.outputs.prerelease }}
+          TARGET_SHA: ${{ needs.commit-back.outputs.sha }}
+        run: |
+          set -euo pipefail
+          target="${TARGET_SHA:-$GITHUB_SHA}"
+          ls -l dist
+          prerelease_flag=""
+          if [ "$PRERELEASE" = "true" ]; then
+            prerelease_flag="--prerelease"
+          fi
+          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "既存リリース $VERSION のアセットを差し替える。"
+            gh release upload "$VERSION" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$VERSION" \
+              --title "星空の明るさ調査 GeoJSONデータ $VERSION" \
+              --notes-file dist/release-notes.md \
+              $prerelease_flag \
+              --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$VERSION" dist/* \
+              --target "$target" \
+              --title "星空の明るさ調査 GeoJSONデータ $VERSION" \
+              --notes-file dist/release-notes.md \
+              $prerelease_flag \
+              --repo "$GITHUB_REPOSITORY"
+          fi
+          gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json url --jq .url
