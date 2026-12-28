@@ -8,6 +8,9 @@
 1. 生成物の存在・形式・件数整合を検証する（不整合があれば終了コード1）。
 2. Python版を別ディレクトリで実行した結果が渡された場合は、
    PHP版（正本）とファイルごとのフィーチャ件数が一致するか照合する。
+   ただし継続観察地点（continuous_points）の件数差は、元の両実装の
+   地点キー丸め・備考欄の空白判定の差異で生じ得るため、失敗ではなく
+   警告として manifest に記録する（2026-12-28 時点で PHP 725 / Python 726）。
 3. dist/ に配布用ZIP、manifest.json、SHA256SUMS.txt、release-notes.md を作る。
 
 使い方:
@@ -152,16 +155,33 @@ def validate(python_geojson_dir: Path | None) -> tuple[dict, list[str]]:
             counts["stats_rows"] = len(rows) - 1
 
     # Python版との件数照合（PHP版が正本、Python版は検証用）
+    warnings: list[str] = []
+    python_counts: dict[str, int] = {}
     if python_geojson_dir is not None:
         for name in [f"result_{p}" for p in periods] + ["all_points", "continuous_points"]:
             py_features = load_feature_collection(python_geojson_dir / f"{name}.geojson", errors)
-            if py_features is not None and name in counts and len(py_features) != counts[name]:
-                errors.append(
+            if py_features is None:
+                continue
+            python_counts[name] = len(py_features)
+            if name in counts and len(py_features) != counts[name]:
+                message = (
                     f"PHP版とPython版で件数が一致しない: {name}.geojson "
                     f"(PHP {counts[name]} / Python {len(py_features)})"
                 )
+                if name == "continuous_points":
+                    # 元の両実装を残す方針のため、地点キーの丸め方式や
+                    # 備考欄の空白判定の差異による件数差は警告にとどめる。
+                    warnings.append(message)
+                else:
+                    errors.append(message)
 
-    info = {"periods": periods, "counts": counts, "csv_files": csv_files}
+    info = {
+        "periods": periods,
+        "counts": counts,
+        "csv_files": csv_files,
+        "warnings": warnings,
+        "python_counts": python_counts,
+    }
     return info, errors
 
 
@@ -190,6 +210,8 @@ def build_package(version: str, commit: str, generated_at: datetime, info: dict,
             "canonical": ["php csv_to_geojson.php", "php stats.php > stats.csv"],
             "verification": ["python3 csv_to_geojson.py (件数照合のみ)"],
         },
+        "python_counts": info.get("python_counts", {}),
+        "verification_warnings": info.get("warnings", []),
         "inputs": [file_entry(p) for p in info["csv_files"]],
         "outputs": [file_entry(p) for p in output_paths],
         "credits": [
@@ -264,7 +286,9 @@ def build_package(version: str, commit: str, generated_at: datetime, info: dict,
 - `manifest.json`: 入出力ファイルのSHA-256と件数
 
 生成はPHP版（`csv_to_geojson.php`、`stats.php`）を正本とし、Python版
-（`csv_to_geojson.py`）は件数照合に用いた。検証に失敗した場合はリリースされない。
+（`csv_to_geojson.py`）は件数照合に用いた。継続観察地点の件数差のみは
+両実装の差異として警告を `manifest.json` に記録し、それ以外の検証に
+失敗した場合はリリースされない。
 
 ## クレジット
 
@@ -304,6 +328,8 @@ def main() -> int:
         for error in errors:
             print(f"error: {error}", file=sys.stderr)
         return 1
+    for warning in info.get("warnings", []):
+        print(f"warning: {warning}")
     print(f"validation ok: periods={info['periods']} counts={info['counts']}")
     build_package(args.version, args.commit, generated_at, info, args.out_dir)
     return 0

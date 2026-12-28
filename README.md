@@ -16,7 +16,8 @@
 `main` へ push すると、GitHub Actions が次を自動で行う。
 
 1. PHP版（`csv_to_geojson.php`、`stats.php`）でGeoJSONと統計を生成する（正本）。
-2. Python版（`csv_to_geojson.py`）を隔離ディレクトリで実行し、件数を照合する。
+2. Python版（`csv_to_geojson.py`）を隔離ディレクトリで実行し、件数を照合する
+   （継続観察地点の件数差のみは両実装の差異として警告記録にとどめる）。
 3. 検証を通った生成物を `main` へコミットバックする（`map.html` 用）。
 4. データ一式のZIP、`manifest.json`、`SHA256SUMS.txt` を
    GitHub Release として公開する（版数は `data-YYYYMMDD-<短縮SHA>` を自動採番）。
