@@ -1,0 +1,7 @@
+# GitHub Actions が生成する配布パッケージと一時ファイル。
+# geojson/・stats.csv・stats.json は map.html から参照されるため
+# リポジトリに残し、Actions が生成してコミットバックする。
+dist/
+generated-data.tar.gz
+__pycache__/
+*.pyc

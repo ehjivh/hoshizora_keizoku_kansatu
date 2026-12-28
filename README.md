@@ -10,6 +10,30 @@
 - **継続観察地点の時系列集計**: 継続的に観測が行われている地点を特定し、調査時期ごとの平均値を算出して時系列データとして出力。
 - **研究用データのクレンジング**: 「備考」欄に記載のある異常値・天候不良等の観測データを集計から自動除外。
 
+## 自動生成とリリース
+
+入力CSV（`csv/result_YYYY_S.csv`、`result_YYYY_W.csv`）や変換プログラムを
+`main` へ push すると、GitHub Actions が次を自動で行う。
+
+1. PHP版（`csv_to_geojson.php`、`stats.php`）でGeoJSONと統計を生成する（正本）。
+2. Python版（`csv_to_geojson.py`）を隔離ディレクトリで実行し、件数を照合する。
+3. 検証を通った生成物を `main` へコミットバックする（`map.html` 用）。
+4. データ一式のZIP、`manifest.json`、`SHA256SUMS.txt` を
+   GitHub Release として公開する（版数は `data-YYYYMMDD-<短縮SHA>` を自動採番）。
+
+新しい調査結果は、CSVを `csv/` に追加して push するだけでよい。
+手元での生成・コミットは不要である。手動実行では版数・リリース有無・
+コミットバック有無を指定できる。設計の詳細は
+[docs/automation.md](docs/automation.md) を参照。
+
+元のPHP版・Python版はそのまま残しており、手元でも従来どおり実行できる。
+
+```bash
+php csv_to_geojson.php   # PHP版（正本）
+php stats.php > stats.csv
+python3 csv_to_geojson.py  # Python版
+```
+
 ## 動作環境
 
 | 要件             | バージョン・指定                         |
